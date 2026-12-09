@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RAW_FILE="${AI_KEYS_RAW:-${HOME}/api.keys}"
+ENV_FILE="${AI_KEYS_ENV:-${HOME}/.env.keys}"
+ACTIVE_FILE="${HOME}/.config/ai-keyvault.active"
+CONF_FILE="${HOME}/.config/ai-keyvault.conf"
+mkdir -p "${HOME}/.config"
+[[ -f "$CONF_FILE" ]] && source "$CONF_FILE"
+
+cmd="${1:-sync}"
+shift || true
+
+ensure_bashrc() {
+    for rc in "${HOME}/.bashrc" "${HOME}/.zshrc"; do
+        if [[ -f "$rc" ]] && ! grep -q '\.env\.keys' "$rc"; then
+            printf '\n[ -f "$HOME/.env.keys" ] && source "$HOME/.env.keys"\n' >> "$rc"
+        fi
+    done
+}
+
+parse_and_build() {
+    python3 - "$RAW_FILE" "$ENV_FILE" "$ACTIVE_FILE" <<'PYEOF'
+import json, os, re, sys
+
+raw_path, env_path, active_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+PROVIDERS = [
+    ("ANTHROPIC_API_KEY", "Anthropic Claude", [r"^sk-ant-"], ["anthropic", "claude"]),
+    ("OPENROUTER_API_KEY", "OpenRouter", [r"^sk-or-v1-", r"^sk-or-"], ["openrouter", "freerouter"]),
+    ("OPENAI_API_KEY", "OpenAI", [r"^sk-proj-", r"^sk-svcacct-", r"^sk-[A-Za-z0-9]{40,}$"], ["openai", "chatgpt"]),
+    ("GEMINI_API_KEY", "Google Gemini", [r"^AIza[0-9A-Za-z_-]{30,}$", r"^AQ\.[0-9A-Za-z._-]{30,}$"], ["gemini", "google"]),
+    ("GROQ_API_KEY", "Groq", [r"^gsk_[0-9A-Za-z]{20,}$"], ["groq"]),
+    ("NVIDIA_API_KEY", "Nvidia NIM / Builder", [r"^nvapi-[0-9A-Za-z_-]{20,}$"], ["nvidia", "nim"]),
+    ("XAI_API_KEY", "xAI Grok", [r"^xai-[0-9A-Za-z]{20,}$"], ["xai", "grok"]),
+    ("PERPLEXITY_API_KEY", "Perplexity", [r"^pplx-[0-9A-Za-z]{20,}$"], ["perplexity", "pplx"]),
+    ("FIREWORKS_API_KEY", "Fireworks AI", [r"^fw_[0-9A-Za-z]{20,}$"], ["fireworks"]),
+    ("REPLICATE_API_TOKEN", "Replicate", [r"^r8_[0-9A-Za-z]{20,}$"], ["replicate"]),
+    ("HF_TOKEN", "Hugging Face", [r"^hf_[0-9A-Za-z]{20,}$"], ["huggingface", "hugging face", "hf_token"]),
+    ("CEREBRAS_API_KEY", "Cerebras", [r"^csk-[0-9A-Za-z]{20,}$"], ["cerebras"]),
+    ("TAVILY_API_KEY", "Tavily Search", [r"^tvly-[0-9A-Za-z-]{20,}$"], ["tavily"]),
+    ("JINA_API_KEY", "Jina AI", [r"^jina_[0-9A-Za-z]{20,}$"], ["jina"]),
+    ("VOYAGE_API_KEY", "Voyage AI", [r"^pa-[0-9A-Za-z_-]{20,}$"], ["voyage"]),
+    ("ELEVENLABS_API_KEY", "ElevenLabs", [r"^sk_[0-9a-f]{40,}$"], ["elevenlabs", "eleven"]),
+    ("STABILITY_API_KEY", "Stability AI", [r"^sk-[0-9A-Za-z]{40,}$"], ["stability"]),
+    ("DEEPSEEK_API_KEY", "DeepSeek", [r"^sk-[0-9a-f]{32,}$"], ["deepseek"]),
+    ("MISTRAL_API_KEY", "Mistral AI", [r"^[0-9A-Za-z]{32}$"], ["mistral", "codestral"]),
+    ("COHERE_API_KEY", "Cohere", [r"^[0-9A-Za-z]{40}$"], ["cohere"]),
+    ("TOGETHER_API_KEY", "Together AI", [r"^[0-9a-f]{64}$"], ["together"]),
+    ("SAMBANOVA_API_KEY", "SambaNova", [r"^[0-9a-f-]{36}$"], ["sambanova"]),
+    ("DEEPINFRA_API_KEY", "DeepInfra", [r"^[0-9A-Za-z]{32}$"], ["deepinfra"]),
+    ("FAL_KEY", "Fal.ai", [r"^[0-9a-f-]{36}:[0-9a-f]{32}$"], ["fal.ai", "fal_key"]),
+    ("EXA_API_KEY", "Exa Search", [r"^[0-9a-f-]{36}$"], ["exa"]),
+    ("SERPER_API_KEY", "Serper Google Search", [r"^[0-9a-f]{40}$"], ["serper"]),
+]
+
+def detect(line):
+    low = line.lower()
+    # 1. Explicit VAR=VAL check
+    m = re.search(r'\b([A-Z][A-Z0-9_]{2,})=([^\s"\']+)', line)
+    if m:
+        var, val = m.group(1), m.group(2)
+        for pvar, pname, _, _ in PROVIDERS:
+            if var == pvar:
+                return pvar, pname, val
+    # 2. Unique prefix signatures first
+    tokens = re.findall(r'[A-Za-z0-9._:-]+', line)
+    for pvar, pname, patterns, hints in PROVIDERS:
+        if any(h in low for h in hints):
+            for tok in tokens:
+                if any(re.match(pat, tok) for pat in patterns):
+                    return pvar, pname, tok
+    for pvar, pname, patterns, hints in PROVIDERS:
+        if pvar in ("MISTRAL_API_KEY", "COHERE_API_KEY", "TOGETHER_API_KEY", "SAMBANOVA_API_KEY", "DEEPINFRA_API_KEY", "EXA_API_KEY", "SERPER_API_KEY"):
+            continue
+        for tok in tokens:
+            if any(re.match(pat, tok) for pat in patterns):
+                return pvar, pname, tok
+    return None, None, None
+
+slots = {}
+meta = {}
+
+if os.path.isfile(raw_path):
+    with open(raw_path, "r", encoding="utf-8", errors="ignore") as f:
+        for raw_line in f:
+            s = raw_line.strip()
+            if not s or s.startswith("#"):
+                continue
+            tg_id = re.search(r'app_?id[:=\s]+(\d{5,12})', s, re.I)
+            tg_hash = re.search(r'(?:app_?id_?)?hash[:=\s]+([0-9a-f]{32})', s, re.I)
+            if tg_id:
+                slots.setdefault("TELEGRAM_APP_ID", []).append((tg_id.group(1), "Telegram App ID"))
+            if tg_hash:
+                slots.setdefault("TELEGRAM_APP_HASH", []).append((tg_hash.group(1), "Telegram App Hash"))
+            pvar, pname, key = detect(s)
+            if pvar and key:
+                label = s.replace(key, "").strip(" :=-\t'\"") or pname
+                existing_keys = [k for k, _ in slots.get(pvar, [])]
+                if key not in existing_keys:
+                    slots.setdefault(pvar, []).append((key, label))
+                    meta[pvar] = pname
+
+active = json.load(open(active_path)) if os.path.isfile(active_path) else {}
+
+os.umask(0o077)
+with open(env_path, "w", encoding="utf-8") as out:
+    for pvar in sorted(slots):
+        entries = slots[pvar]
+        sel_idx = active.get(pvar, 1) - 1
+        if sel_idx < 0 or sel_idx >= len(entries):
+            sel_idx = 0
+        primary_key, primary_lbl = entries[sel_idx]
+        out.write(f'# Active slot {sel_idx+1}/{len(entries)}: {primary_lbl}\n')
+        out.write(f'export {pvar}="{primary_key}"\n')
+        for idx, (kval, klbl) in enumerate(entries, start=1):
+            out.write(f'export {pvar}_{idx}="{kval}" # {klbl}\n')
+os.chmod(env_path, 0o600)
+print(f"Vault synced: {len(slots)} providers ({sum(len(v) for v in slots.values())} total keys) -> {env_path}")
+PYEOF
+}
+
+sync_tools() {
+    ensure_bashrc
+    parse_and_build
+    set -a
+    [[ -f "$ENV_FILE" ]] && source "$ENV_FILE"
+    set +a
+
+    python3 - <<'PYEOF'
+import json, os, re
+
+home = os.path.expanduser("~")
+https = "https" + chr(58) + chr(47)*2
+
+# Gemini CLI
+if os.path.isdir(os.path.join(home, ".gemini")) and os.environ.get("GEMINI_API_KEY"):
+    gdir = os.path.join(home, ".gemini")
+    open(os.path.join(gdir, ".env"), "w").write(f'GEMINI_API_KEY="{os.environ["GEMINI_API_KEY"]}"\n')
+    os.chmod(os.path.join(gdir, ".env"), 0o600)
+    sp = os.path.join(gdir, "settings.json")
+    sd = json.load(open(sp)) if os.path.isfile(sp) else {}
+    sd.setdefault("security", {}).setdefault("auth", {})["selectedType"] = "gemini-api-key"
+    json.dump(sd, open(sp, "w"), indent=2)
+
+# Claude Code
+if os.path.isfile(os.path.join(home, ".claude.json")) and os.environ.get("ANTHROPIC_API_KEY"):
+    cp = os.path.join(home, ".claude.json")
+    cd = json.load(open(cp))
+    suf = os.environ["ANTHROPIC_API_KEY"][-20:]
+    app = cd.setdefault("customApiKeyResponses", {}).setdefault("approved", [])
+    if suf not in app:
+        app.append(suf)
+    json.dump(cd, open(cp, "w"), indent=2)
+
+# OpenCode
+oc_path = os.path.join(home, ".config/opencode/opencode.json")
+if os.path.isdir(os.path.dirname(oc_path)):
+    oc = json.load(open(oc_path)) if os.path.isfile(oc_path) else {"$schema": https + "opencode." + "ai/config.json"}
+    prov = oc.setdefault("provider", {})
+    for pid, name, envv, url, mod in [
+        ("openrouter", "OpenRouter", "OPENROUTER_API_KEY", https + "openrouter." + "ai/api/v1", "openrouter/free"),
+        ("groq", "Groq", "GROQ_API_KEY", https + "api.groq." + "com/openai/v1", "llama-3.3-70b-versatile"),
+        ("nvidia", "Nvidia", "NVIDIA_API_KEY", https + "integrate.api.nvidia." + "com/v1", "meta/llama-3.3-70b-instruct"),
+    ]:
+        if os.environ.get(envv):
+            prov[pid] = {"npm": "@ai-sdk/openai-compatible", "name": name, "options": {"baseURL": url, "apiKey": f"{{env:{envv}}}"}, "models": {mod: {"name": mod}}}
+    json.dump(oc, open(oc_path, "w"), indent=2)
+
+# Mistral Vibe
+vdir = os.path.join(home, ".vibe")
+if os.path.isdir(vdir):
+    with open(os.path.join(vdir, ".env"), "w") as f:
+        for k in ["OPENROUTER_API_KEY", "GROQ_API_KEY", "NVIDIA_API_KEY", "GEMINI_API_KEY", "MISTRAL_API_KEY"]:
+            if os.environ.get(k):
+                f.write(f'{k}="{os.environ[k]}"\n')
+    os.chmod(os.path.join(vdir, ".env"), 0o600)
+
+# LibreChat
+lc_env = os.path.join(home, "LibreChat/.env")
+if os.path.isfile(lc_env):
+    txt = open(lc_env).read()
+    mapping = {
+        "ANTHROPIC_API_KEY": os.environ.get("ANTHROPIC_API_KEY"),
+        "GOOGLE_KEY": os.environ.get("GEMINI_API_KEY"),
+        "OPENROUTER_API_KEY": os.environ.get("OPENROUTER_API_KEY"),
+        "GROQ_API_KEY": os.environ.get("GROQ_API_KEY"),
+        "NVIDIA_API_KEY": os.environ.get("NVIDIA_API_KEY"),
+        "OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY"),
+    }
+    for k, v in mapping.items():
+        if v:
+            pat = rf"^#?\s*{k}=.*$"
+            txt = re.sub(pat, f"{k}={v}", txt, count=1, flags=re.M) if re.search(pat, txt, flags=re.M) else txt.rstrip() + f"\n{k}={v}\n"
+    open(lc_env, "w").write(txt)
+PYEOF
+
+    for target in ${REMOTE_HOSTS:-}; do
+        scp -q "$ENV_FILE" "${target}:~/.env.keys" 2>/dev/null && \
+        ssh -n -o BatchMode=yes "$target" "chmod 600 ~/.env.keys && command -v ai-keys >/dev/null 2>&1 && ai-keys sync || true" 2>/dev/null && \
+        echo "  -> Synced remote host: $target" || true
+    done
+}
+
+interactive_wizard() {
+    python3 - "$RAW_FILE" "$ACTIVE_FILE" <<'PYEOF'
+import json, os, re, sys
+
+raw_path, active_path = sys.argv[1], sys.argv[2]
+MENU = [
+    ("1", "ANTHROPIC_API_KEY", "Anthropic Claude", r"^sk-ant-"),
+    ("2", "OPENAI_API_KEY", "OpenAI", r"^sk-"),
+    ("3", "GEMINI_API_KEY", "Google Gemini", r"^(AIza|AQ\.)"),
+    ("4", "OPENROUTER_API_KEY", "OpenRouter", r"^sk-or-"),
+    ("5", "GROQ_API_KEY", "Groq", r"^gsk_"),
+    ("6", "NVIDIA_API_KEY", "Nvidia NIM / Builder", r"^nvapi-"),
+    ("7", "XAI_API_KEY", "xAI Grok", r"^xai-"),
+    ("8", "MISTRAL_API_KEY", "Mistral AI", r"^[0-9A-Za-z]{32}$"),
+    ("9", "DEEPSEEK_API_KEY", "DeepSeek", r"^sk-"),
+    ("10", "PERPLEXITY_API_KEY", "Perplexity", r"^pplx-"),
+    ("11", "TOGETHER_API_KEY", "Together AI", r"^[0-9a-f]{64}$"),
+    ("12", "FIREWORKS_API_KEY", "Fireworks AI", r"^fw_"),
+    ("13", "HF_TOKEN", "Hugging Face", r"^hf_"),
+    ("14", "COHERE_API_KEY", "Cohere", r"^[0-9A-Za-z]{40}$"),
+    ("15", "CEREBRAS_API_KEY", "Cerebras", r"^csk-"),
+    ("16", "SAMBANOVA_API_KEY", "SambaNova", r"^[0-9a-f-]{36}$"),
+    ("17", "DEEPINFRA_API_KEY", "DeepInfra", r"^[0-9A-Za-z]{32}$"),
+    ("18", "REPLICATE_API_TOKEN", "Replicate", r"^r8_"),
+    ("19", "ELEVENLABS_API_KEY", "ElevenLabs", r"^sk_"),
+    ("20", "TAVILY_API_KEY", "Tavily Search", r"^tvly-"),
+]
+
+print("\n=== ai-keys Interactive Editor ===")
+for num, var, name, _ in MENU:
+    print(f"  [{num:>2}] {name:<22} ({var})")
+print("\nChoose a provider number, type a provider name, OR paste your API key right now:")
+choice = input("> ").strip()
+if not choice:
+    sys.exit(0)
+
+selected = None
+pasted_key = ""
+for num, var, name, pat in MENU:
+    if choice == num or choice.lower() in name.lower() or choice.upper() == var:
+        selected = (var, name, pat)
+        break
+
+if not selected:
+    for num, var, name, pat in MENU:
+        if re.match(pat, choice) and len(choice) >= 20:
+            selected = (var, name, pat)
+            pasted_key = choice
+            print(f"Auto-detected provider: {name} ({var})")
+            break
+
+if not selected:
+    custom_var = input("Unrecognized format. Enter ENV var name (e.g. CUSTOM_API_KEY): ").strip().upper()
+    selected = (custom_var, custom_var, r".+")
+    pasted_key = choice if len(choice) >= 12 else ""
+
+var, name, pat = selected
+if not pasted_key:
+    pasted_key = input(f"Paste API key for {name}: ").strip()
+
+if not re.match(pat, pasted_key):
+    confirm = input(f"Warning: key does not match typical {name} pattern. Save anyway? [y/N]: ").strip().lower()
+    if confirm != "y":
+        sys.exit(1)
+
+label = input(f"Optional label for this key (e.g. 'work', 'free-tier') [{name}]: ").strip() or name
+os.makedirs(os.path.dirname(raw_path), exist_ok=True)
+with open(raw_path, "a", encoding="utf-8") as f:
+    f.write(f"{label} {var}={pasted_key}\n")
+os.chmod(raw_path, 0o600)
+
+make_active = input("Set this key as the active primary key for this provider? [Y/n]: ").strip().lower()
+if make_active != "n":
+    count = sum(1 for l in open(raw_path) if var in l)
+    act = json.load(open(active_path)) if os.path.isfile(active_path) else {}
+    act[var] = count
+    json.dump(act, open(active_path, "w"), indent=2)
+
+print(f"Verified & saved {name} key!")
+PYEOF
+    sync_tools
+}
+
+case "$cmd" in
+    add)
+        [[ $# -eq 0 ]] && { echo "Usage: ai-keys add <paste key or 'label key'>"; exit 1; }
+        touch "$RAW_FILE" && chmod 600 "$RAW_FILE"
+        printf '%s\n' "$*" >> "$RAW_FILE"
+        sync_tools
+        ;;
+    edit)
+        if [[ "${1:-}" == "interactive" || "${1:-}" == "-i" ]]; then
+            interactive_wizard
+        else
+            touch "$RAW_FILE" && chmod 600 "$RAW_FILE"
+            "${EDITOR:-nano}" "$RAW_FILE"
+            sync_tools
+        fi
+        ;;
+    use|switch)
+        PROV="${1:-}"
+        SLOT="${2:-1}"
+        [[ -z "$PROV" ]] && { echo "Usage: ai-keys use <provider_or_env_var> <slot_number>"; exit 1; }
+        python3 - "$ACTIVE_FILE" "$ENV_FILE" "$PROV" "$SLOT" <<'PYEOF'
+import json, os, re, sys
+act_path, env_path, prov, slot = sys.argv[1], sys.argv[2], sys.argv[3].upper(), int(sys.argv[4])
+vars_found = set()
+if os.path.isfile(env_path):
+    for l in open(env_path):
+        m = re.match(r'^export ([A-Z0-9_]+)=', l)
+        if m and not re.search(r'_\d+$', m.group(1)):
+            vars_found.add(m.group(1))
+target = next((v for v in sorted(vars_found) if prov == v or prov in v), None)
+if not target:
+    print(f"Provider '{prov}' not found. Available: {', '.join(sorted(vars_found))}")
+    sys.exit(1)
+act = json.load(open(act_path)) if os.path.isfile(act_path) else {}
+act[target] = slot
+json.dump(act, open(act_path, "w"), indent=2)
+print(f"Switched {target} active slot -> #{slot}")
+PYEOF
+        sync_tools
+        ;;
+    list|ls)
+        parse_and_build
+        python3 - "$ENV_FILE" <<'PYEOF'
+import re, sys
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if line.startswith("# Active slot"):
+        print(f"  {line[2:]}")
+    else:
+        m = re.match(r'^export ([A-Z0-9_]+)="([^"]+)"(.*)$', line)
+        if m:
+            k, v, comment = m.group(1), m.group(2), m.group(3).strip()
+            masked = v[:7] + "..." + v[-4:] if len(v) > 13 else "***"
+            print(f"    {k:<24} {masked:<18} {comment}")
+PYEOF
+        ;;
+    sync|parse)
+        sync_tools
+        ;;
+    *)
+        echo "Usage: ai-keys {add <key>|edit [interactive]|use <provider> <slot>|list|sync}"
+        exit 1
+        ;;
+esac

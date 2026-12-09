@@ -1,0 +1,10 @@
+Source: ai-keyvault
+Section: utils
+Priority: optional
+Maintainer: Maintainer <maintainer@https://github.com>
+Standards-Version: 4.6.2
+
+Package: ai-keyvault
+Architecture: all
+Depends: python3, bash
+Description: Multi-provider AI API key vault, interactive editor, and config sync CLI

@@ -1,0 +1,3 @@
+#!/bin/bash
+set -e
+echo "Package bin/ai-keys into /usr/local/bin/ai-keys"

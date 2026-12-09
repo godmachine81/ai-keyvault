@@ -1,0 +1,7 @@
+pkgname=ai-keyvault
+pkgver=1.1.0
+pkgrel=1
+pkgdesc="Multi-provider AI API key vault, interactive editor, and config sync CLI"
+arch=(any)
+license=(MIT)
+depends=(python bash)
